@@ -1247,6 +1247,7 @@ def _builds_editor(builds, frame, key, label, month=None):
             if d1.button("🗑️ Yes, delete", type="primary", key=f"del_yes_{key}_{version}"):
                 try:
                     delete_builds(removed)
+                    st.session_state["builds_own_save_at"] = now_local()
                     st.session_state["_toast"] = f"🗑️ Deleted {len(removed)} build{'s' if len(removed) != 1 else ''}"
                 except Exception as e:
                     st.session_state["_flash_error"] = str(e)
@@ -1275,7 +1276,7 @@ def _builds_editor(builds, frame, key, label, month=None):
                 if values["qc_status"] == "Completed" and not values[QC_DATE]:
                     values[QC_DATE] = today
                 insert_build(values)
-            st.session_state[f"builds_saved_at_{key}"] = now_local()
+            st.session_state[f"builds_saved_at_{key}"] = st.session_state["builds_own_save_at"] = now_local()
         except Exception as e:
             st.error(f"Could not save your last change, it will retry on your next edit. ({e})")
             needs_reload = False
@@ -1798,7 +1799,8 @@ def _render_build_checklist(builds, checks):
         """One checklist section. A tick, N/A or comment reruns only this section, which saves it in the
         background without reloading the rest of the page, so you can keep working straight away."""
         # Each section has its own reload counter, so refreshing one never disturbs another.
-        sv = st.session_state.get(f"chk_ver_{build_id}_{si}", 0)
+        sv_n = st.session_state.get(f"chk_ver_{build_id}_{si}", 0)
+        sv = f"{sv_n}r{st.session_state.get('refresh_n', 0)}"    # 🔄 Refresh data reloads every section
         # While a section is open its table and heading stay exactly as they were when it was opened, so
         # quiet auto-saves never reload it under your cursor. Closing the section refreshes it.
         snap_key = f"chk_snap_{build_id}_{si}_{sv}"
@@ -1892,7 +1894,7 @@ def _render_build_checklist(builds, checks):
                     st.error(f"Could not save your last change, it will retry on your next click. ({e})")
             if refresh_after:
                 # Tick all: reload just this section (it stays open) so the table shows the new ticks
-                st.session_state[f"chk_ver_{build_id}_{si}"] = sv + 1
+                st.session_state[f"chk_ver_{build_id}_{si}"] = sv_n + 1
                 st.rerun(scope="fragment")
             saved_at = st.session_state.get(f"chk_saved_at_{build_id}_{si}")
             st.caption(f"✓ Saved automatically at {saved_at:%I:%M:%S %p}" if saved_at
@@ -1916,7 +1918,10 @@ def _render_build_checklist(builds, checks):
 
     def pick(col, label, options, current, k):
         opts = [NONE, *options] + ([current] if current and current not in options else [])
-        return col.selectbox(label, opts, index=opts.index(current) if current else 0, key=f"{k}_{build_id}_{ver}")
+        # The saved value is part of the key: when someone else changes it, this box shows their value
+        # (instead of keeping an old one, which would then be saved back over their change).
+        return col.selectbox(label, opts, index=opts.index(current) if current else 0,
+                             key=f"{k}_{build_id}_{ver}_{current or ''}")
 
     with st.container(border=True):
         n1, n2, n3, n4 = st.columns(4)
@@ -1938,6 +1943,7 @@ def _render_build_checklist(builds, checks):
             if field_changes.get("qc_status") == "Completed" and not _to_date(getattr(b, QC_DATE, None)):
                 field_changes[QC_DATE] = today_local()
             update_build(build_id, field_changes)
+            st.session_state["builds_own_save_at"] = now_local()
             st.session_state["_toast"] = f"✅ Saved for {txt(b.company_name)}"
         except Exception as e:
             st.session_state["_flash_error"] = f"Could not save your change, please try again. ({e})"
@@ -2978,6 +2984,46 @@ MONTH_VIEWS = ("📅 Monthly Builds",)    # sections that use the sidebar Month 
 LIVE_VIEWS = ("📊 Dashboard",)          # sections that refresh themselves every 30 seconds
 
 
+def _reload_tables():
+    """🔄 Refresh data: the Monthly Builds table and open checklist sections keep the copy they loaded
+    (so saving never reloads them under your cursor); this makes them load the latest from the database."""
+    st.session_state["builds_editor_version"] = st.session_state.get("builds_editor_version", 0) + 1
+    st.session_state["refresh_n"] = st.session_state.get("refresh_n", 0) + 1
+    st.session_state.pop("builds_seen_sig", None)      # the notice starts afresh from what's now shown
+
+
+def _builds_signature(builds):
+    """A short fingerprint of every build's saved values, to notice changes made by others."""
+    return hashlib.md5(pd.util.hash_pandas_object(builds.astype(str), index=False).values.tobytes()).hexdigest()
+
+
+@st.fragment(run_every="30s")
+def _changes_notice(view):
+    """Checks every 30 seconds whether anyone changed the builds, and offers to load their changes.
+    (It doesn't reload by itself, so it never interrupts what you're typing.)"""
+    try:
+        sig = _builds_signature(load_builds())
+    except Exception:
+        return
+    seen = st.session_state.get("builds_seen_sig")
+    if seen is None or st.session_state.get("builds_seen_view") != view:
+        st.session_state["builds_seen_sig"], st.session_state["builds_seen_view"] = sig, view
+        return
+    if sig == seen:
+        return
+    mine = st.session_state.get("builds_own_save_at")
+    if mine and (now_local() - mine).total_seconds() < 35:
+        st.session_state["builds_seen_sig"] = sig          # just your own save: nothing new to show
+        return
+    with st.container(border=True):
+        a, b = st.columns([3, 1], vertical_alignment="center")
+        a.markdown("🔔 **Someone else just saved changes.**")
+        if b.button("🔄 Load them", key="load_others", type="primary", width="stretch"):
+            _reload_tables()
+            st.session_state["builds_seen_sig"] = sig
+            st.rerun()
+
+
 def _open_build_from_link(builds):
     """A company name was clicked in Monthly Builds (or the page was opened with ?open_build=<id>):
     go to Quality Check, the builder's page and that build's checklist."""
@@ -3051,15 +3097,15 @@ def render_builds_page():
         if view in LIVE_VIEWS:
             st.caption("🟢 This page refreshes on its own every 30 seconds.")
         else:
-            if st.button("🔄 Refresh data", key="builds_refresh", width="stretch",
-                         help="Load the latest changes saved by others. Save your own edits first, "
-                              "because refreshing clears anything not yet saved."):
-                st.rerun()
+            st.button("🔄 Refresh data", key="builds_refresh", width="stretch", on_click=_reload_tables,
+                      help="Load the latest changes saved by others. Your own changes are already saved.")
             st.caption(f"Data as of {now_local():%I:%M %p} IST. Click Refresh to see changes others have saved.")
         st.button("🏠 Home", key="go_home", width="stretch", on_click=_go_home)
 
     st.title(view)
     st.caption(SECTIONS[view])
+    if view not in LIVE_VIEWS:
+        _changes_notice(view)
     if view == "📊 Dashboard":
         _live(_render_overview)
     elif view == "📅 Monthly Builds":
