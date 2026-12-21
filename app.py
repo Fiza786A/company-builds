@@ -1069,7 +1069,7 @@ def _filter_builds(table, key, fields=None):
     keys = {"Status": f"flt_st_{key}", "QC Status": f"flt_qs_{key}", "UA Status": f"flt_ua_{key}",
             "Balance Status": f"flt_bal_{key}", "Built By": f"flt_bb_{key}",
             "QC": f"flt_qb_{key}", "Assigned By": f"flt_ab_{key}",
-            "Company Name": f"flt_cn_{key}", "Company Code": f"flt_cc_{key}"}
+            "Company Name": f"flt_cn_{key}", "Company Code": f"flt_cc_{key}", "Hierarchy": f"flt_hi_{key}"}
     if fields:                                  # a smaller set of filters, e.g. on a person's page
         keys = {col: k for col, k in keys.items() if col in fields}
     q_key = f"flt_q_{key}"
@@ -1091,6 +1091,7 @@ def _filter_builds(table, key, fields=None):
             "Built By": (people_in("Built By"), str), "QC": (people_in("QC"), str),
             "Assigned By": (people_in("Assigned By"), str),
             "Company Name": (values_in("Company Name"), str), "Company Code": (values_in("Company Code"), str),
+            "Hierarchy": (values_in("Hierarchy"), str),
         }
         picks = {col: st.multiselect(col, options[col][0], key=k, format_func=options[col][1], placeholder="All")
                  for col, k in keys.items()}
@@ -1104,7 +1105,7 @@ def _filter_builds(table, key, fields=None):
     for col, chosen in picks.items():
         if not chosen:
             continue
-        if col in ("Status", "QC Status", "UA Status", "Balance Status", "Company Name", "Company Code"):
+        if col in ("Status", "QC Status", "UA Status", "Balance Status", "Company Name", "Company Code", "Hierarchy"):
             keep &= table[col].isin(chosen)
         else:
             keep &= table[col].map(lambda v: any(p in chosen for p in _people(v)))
