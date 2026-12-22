@@ -175,7 +175,7 @@ def sqlite_conn():
     if "notes" not in cols:
         conn.execute("ALTER TABLE build_checks ADD COLUMN notes TEXT")
     bcols = [r[1] for r in conn.execute("PRAGMA table_info(builds)")]
-    for col in ("ua_status", "balance_status", "qc_completion_date", "build_month", "comments"):
+    for col in ("ua_status", "balance_status", "qc_completion_date", "build_month", "comments", "sort_order"):
         if col not in bcols:
             conn.execute(f"ALTER TABLE builds ADD COLUMN {col} TEXT")
     conn.commit()
@@ -222,12 +222,16 @@ BUILD_MONTH_COLUMN = {"enabled": True}  # turns off if the database doesn't have
 # Free-text comment on a build (last column of the Monthly Builds table).
 COMMENTS = "comments"
 COMMENTS_COLUMN = {"enabled": True}     # turns off if the database doesn't have this column yet
+# Where a build sits in the Monthly Builds table, once it's been moved or added between two rows.
+# Blank = its id, i.e. the order it was added.
+SORT_ORDER = "sort_order"
+SORT_ORDER_COLUMN = {"enabled": True}   # turns off if the database doesn't have this column yet
 # Payroll Leads who assign builds (US team). Add names here as needed.
 PAYROLL_LEADS = ["Angela", "Bryn", "Chelsi","Dakota", "Erin", "Gabrielle", "Jailon", "Jessica Gomez", "Jessikah", "Kristin", "Lauren", "Macy", "Maria", "Tiffany"]
 
 BUILD_COLS = ["id", "company_name", "company_code", "hierarchy", "status", "completion_date",
               "due_date", "built_by", "assigned_by", "qc_by", "qc_status", "ua_status", "balance_status",
-              "qc_completion_date", "build_month", "comments"]
+              "qc_completion_date", "build_month", "comments", "sort_order"]
 CHECK_COLS = ["build_id", "item_id", "built", "qc", "na", "comments", "notes"]
 BUILD_FIELDS = {  # column shown in the tracker -> database field, in the order the tables show them
     "Company Name": "company_name", "Company Code": "company_code", "Hierarchy": "hierarchy",
@@ -601,7 +605,8 @@ def load_builds():
         # If the database is missing newer columns (Build month, QC Completed, UA/Balance), load without
         # them: they're shown blank and not saved until the column is added.
         optional = [((BUILD_MONTH,), BUILD_MONTH_COLUMN), ((QC_DATE,), QC_DATE_COLUMN),
-                    (tuple(EXTRA_STATUS), EXTRA_COLUMNS), ((COMMENTS,), COMMENTS_COLUMN)]
+                    (tuple(EXTRA_STATUS), EXTRA_COLUMNS), ((COMMENTS,), COMMENTS_COLUMN),
+                    ((SORT_ORDER,), SORT_ORDER_COLUMN)]
         try:
             df = pd.DataFrame(_fetch_all("builds", ",".join(BUILD_COLS)), columns=BUILD_COLS)
             for _cols, flag in optional:
@@ -627,6 +632,7 @@ def load_builds():
             conn.close()
     for col in (*DATE_FIELDS, BUILD_MONTH):
         df[col] = df[col].map(_to_date).astype(object)
+    df[SORT_ORDER] = pd.to_numeric(df[SORT_ORDER], errors="coerce").astype(float)
     for col in ("company_name", "company_code", "hierarchy", "status", "built_by", "assigned_by", "qc_by",
                 "qc_status", COMMENTS):
         df[col] = df[col].map(_clean_text).astype(object)
@@ -707,7 +713,8 @@ def _db_fields(fields):
     return {k: _db_value(v) for k, v in fields.items()
             if (EXTRA_COLUMNS["enabled"] or k not in EXTRA_STATUS) and (QC_DATE_COLUMN["enabled"] or k != QC_DATE)
             and (BUILD_MONTH_COLUMN["enabled"] or k != BUILD_MONTH)
-            and (COMMENTS_COLUMN["enabled"] or k != COMMENTS)}
+            and (COMMENTS_COLUMN["enabled"] or k != COMMENTS)
+            and (SORT_ORDER_COLUMN["enabled"] or k != SORT_ORDER)}
 
 
 def insert_builds(rows):
@@ -728,7 +735,7 @@ def insert_build(row):
     if USE_SUPABASE:
         res = get_supabase().table("builds").insert(row).execute()
         return int(res.data[0]["id"])
-    cols = [*BUILD_FIELDS.values(), BUILD_MONTH]
+    cols = [*BUILD_FIELDS.values(), BUILD_MONTH, SORT_ORDER]
     conn = sqlite_conn()
     cur = conn.execute(f"INSERT INTO builds({','.join(cols)}) VALUES({','.join(':' + c for c in cols)})",
                        {c: row.get(c) for c in cols})
@@ -1115,10 +1122,63 @@ def _filter_builds(table, key, fields=None):
     return table[keep].reset_index(drop=True)     # a plain 0..n index, so adding rows still works
 
 
+def _with_blank_row(table, at):
+    """The table with one empty row where ＋ was clicked. It's saved as a build once it has a Company Name."""
+    if not at:
+        return table
+    ids = [int(i) for i in table["id"]]
+    if at["next"] in ids:
+        n = ids.index(at["next"])
+    elif at["prev"] in ids:
+        n = ids.index(at["prev"]) + 1
+    else:
+        return table
+    rows = table.astype(object).to_dict("records")
+    rows.insert(n, {c: None for c in table.columns})
+    out = pd.DataFrame(rows, columns=table.columns, dtype=object)
+    for c in ("#", "id"):
+        out[c] = out[c].astype("Int64")
+    return out
+
+
+def _in_row_order(frame):
+    """Builds in the order the table shows them, with that position in a _pos column."""
+    frame = frame.assign(_pos=frame[SORT_ORDER].fillna(frame["id"]).astype(float))
+    return frame.sort_values(["_pos", "id"])
+
+
+def _order_between(frame, prev_id, next_id, moving=None):
+    """The sort_order that puts a build right after prev_id (or right before next_id).
+    None = no neighbour found, so it simply goes at the bottom."""
+    for _attempt in range(2):
+        rows = _in_row_order(frame[frame["id"] != moving] if moving is not None else frame)
+        ids, pos = [int(i) for i in rows["id"]], [float(p) for p in rows["_pos"]]
+        if prev_id in ids:
+            at = ids.index(prev_id) + 1
+        elif next_id in ids:
+            at = ids.index(next_id)
+        else:
+            return None
+        if at == 0:
+            return pos[0] - 1
+        if at == len(ids):
+            return pos[-1] + 0.001      # stays above builds added later (their position is their id)
+        middle = (pos[at - 1] + pos[at]) / 2
+        if pos[at - 1] < middle < pos[at]:
+            return middle
+        # No room left between the two (after very many moves to one spot): space the month out evenly, once.
+        step = max((pos[-1] - pos[0]) / max(len(ids) - 1, 1), 0.001)
+        spaced = {i: pos[0] + n * step for n, i in enumerate(ids)}
+        for i, p in spaced.items():
+            update_build(i, {SORT_ORDER: p})
+        frame = frame.assign(**{SORT_ORDER: [spaced.get(int(i), p) for i, p in zip(frame["id"], frame[SORT_ORDER])]})
+    return None
+
+
 def _builds_editor(builds, frame, key, label, month=None):
     """Editable builds table: click a cell to edit, add a row at the bottom, or select rows and delete them.
     Edits and new rows save automatically in the background; deleting asks for confirmation first."""
-    frame = frame.sort_values("id")      # in the order they were added; new builds go at the bottom
+    frame = _in_row_order(frame)         # in the order they were added, unless rows were moved
     table = _filter_builds(_builds_table(frame), key)
     fresh = table
     table = table.reset_index(drop=True)
@@ -1127,7 +1187,9 @@ def _builds_editor(builds, frame, key, label, month=None):
     st.session_state["cb_name_ids"] = {str(n): int(i) for n, i in zip(table["Company Name"], table["id"])
                                        if isinstance(n, str) and pd.notna(i)}
     st.caption("Click a cell to edit (saves automatically, keep going) · add a build in the empty last row · "
-               "to delete, tick the box at the left of a row and click 🗑️")
+               "to delete, tick the box at the left of a row and click 🗑️"
+               + (" · point at a row's # to add a row above it (＋) or drag it (⠿)"
+                  if _row_tools is not None and SORT_ORDER_COLUMN["enabled"] else ""))
     save_bar = st.container()           # save status and delete confirmation show here
     if USE_SUPABASE and not QC_DATE_COLUMN["enabled"]:
         st.warning("QC Completed dates can't be saved yet: the database has no qc_completion_date column. "
@@ -1137,6 +1199,10 @@ def _builds_editor(builds, frame, key, label, month=None):
         st.warning("Comments can't be saved yet: the database has no comments column. In Supabase → SQL Editor, "
                    "run: alter table builds add column if not exists comments text; notify pgrst, 'reload schema';"
                    "  — then refresh this page.")
+    if USE_SUPABASE and not SORT_ORDER_COLUMN["enabled"]:
+        st.warning("Rows can't be moved or added in between yet: the database has no sort_order column. In Supabase "
+                   "→ SQL Editor, run: alter table builds add column if not exists sort_order double precision; "
+                   "notify pgrst, 'reload schema';  — then refresh this page.")
 
     def with_extras(base, *cols):
         """Dropdown choices: the standard list, plus any other names already saved (e.g. older builds)."""
@@ -1156,7 +1222,9 @@ def _builds_editor(builds, frame, key, label, month=None):
     for old_k in [k for k in st.session_state if isinstance(k, str)
                   and k.startswith((f"builds_snap_{key}_", f"builds_last_{key}_")) and not k.endswith(tag)]:
         del st.session_state[old_k]
-    table = st.session_state.setdefault(f"builds_snap_{tag}", table)   # what the table shows until it reloads
+    if f"builds_snap_{tag}" not in st.session_state:
+        st.session_state[f"builds_snap_{tag}"] = _with_blank_row(table, st.session_state.pop("builds_blank_at", None))
+    table = st.session_state[f"builds_snap_{tag}"]      # what the table shows until it reloads
     _keep_scroll_position()     # so a reload doesn't jump you back to the top of the page or the table
     keep_box = st.container(key=f"cbkeep_builds_{key}")
     edited = keep_box.data_editor(
@@ -1197,12 +1265,16 @@ def _builds_editor(builds, frame, key, label, month=None):
                 help="For tracking only, not counted in the totals above"),
         })
 
-    originals = {int(r["id"]): r for _, r in table.iterrows()}
+    originals = {int(r["id"]): r for _, r in table.iterrows() if pd.notna(r["id"])}
+    # The rows on screen from top to bottom (None = not saved yet), so a moved row can be told apart.
+    row_ids = [None if i is None or pd.isna(i) else int(i) for i in edited["id"]]
+    st.session_state["builds_row_ids"] = row_ids
+    _row_tools_listener(len(row_ids))
     # What each build looked like when it was last saved, so only real changes are written.
     last = st.session_state.setdefault(f"builds_last_{tag}", {
         rid: {f: _norm(f, r[c]) for c, f in BUILD_FIELDS.items()} for rid, r in originals.items()})
     inserts, updates, problems = [], [], []
-    for _, r in edited.iterrows():
+    for n, (_, r) in enumerate(edited.iterrows()):
         values = {f: _norm(f, r[c]) for c, f in BUILD_FIELDS.items()}
         rid = r.get("id")
         is_new = rid is None or pd.isna(rid)
@@ -1222,6 +1294,10 @@ def _builds_editor(builds, frame, key, label, month=None):
                                     f"({values['company_name']}) to save it here.")
                     continue
             values["status"] = values["status"] or "Pending"
+            below = next((i for i in row_ids[n + 1:] if i is not None), None)
+            if below is not None:                # added between rows (not at the bottom): keep it there
+                above = next((i for i in reversed(row_ids[:n]) if i is not None), None)
+                values[SORT_ORDER] = _order_between(frame, above, below)
             inserts.append(values)
         else:
             diff = {k: v for k, v in values.items() if v != last[int(rid)][k]}
@@ -1256,6 +1332,7 @@ def _builds_editor(builds, frame, key, label, month=None):
             if d2.button("Cancel", key=f"del_no_{key}_{version}"):
                 reload_table()
 
+    row_op = st.session_state.pop("builds_row_op", None)     # a row was dragged, or ＋ was clicked
     # Save in the background: each change is written as soon as it's made, without reloading the table.
     if inserts or updates:
         today = today_local()
@@ -1280,11 +1357,30 @@ def _builds_editor(builds, frame, key, label, month=None):
             st.session_state[f"builds_saved_at_{key}"] = st.session_state["builds_own_save_at"] = now_local()
         except Exception as e:
             st.error(f"Could not save your last change, it will retry on your next edit. ({e})")
-            needs_reload = False
+            needs_reload, row_op = False, None
         if needs_reload:
             if inserts:
                 st.session_state["_toast"] = f"✅ Added {len(inserts)} new build{'s' if len(inserts) != 1 else ''}"
+            if row_op is None:
+                reload_table()
+    # Moving or adding a row comes after the saves above, so an edit made just before it is never lost.
+    if row_op and SORT_ORDER_COLUMN["enabled"]:
+        try:
+            if row_op["kind"] == "move":
+                spot = _order_between(frame, row_op["prev"], row_op["next"], moving=row_op["id"])
+                if spot is not None:
+                    update_build(row_op["id"], {SORT_ORDER: spot})
+                    st.session_state[f"builds_saved_at_{key}"] = st.session_state["builds_own_save_at"] = now_local()
+            else:
+                st.session_state["builds_blank_at"] = row_op
+        except Exception as e:
+            st.session_state["_flash_error"] = f"Could not move the row, please try again. ({e})"
             reload_table()
+        st.session_state["builds_editor_version"] = version + 1
+        try:
+            st.rerun(scope="fragment")            # only the table reloads
+        except st.errors.StreamlitAPIException:
+            st.rerun()
     saved_at = st.session_state.get(f"builds_saved_at_{key}")
     save_bar.caption(f"✓ Saved automatically at {saved_at:%I:%M:%S %p}" if saved_at else "Changes save automatically.")
     st.download_button(f"📥 Download Excel · {label}", data=export_builds_excel(fresh, label),
@@ -2456,6 +2552,135 @@ def _name_click_listener():
         st.html("<style>.st-key-cb_name_click_box { display: none; }</style>")
         with st.container(key="cb_name_click_box"):
             _name_click(key="cb_name_click", data={}, on_name_change=_on_name_click)
+    except Exception:
+        pass
+
+
+# Small invisible helper: pointing at a row's # in Monthly Builds shows two handles over the number.
+# ＋ adds an empty row above it; ⠿ drags the row to another place. Streamlit's table can't do either
+# itself, so this works out which row is under the mouse and tells the app what was asked.
+_ROW_TOOLS_JS = """
+export default function(component) {
+    const T = window.__cbRows = window.__cbRows || {};
+    T.send = component.setTriggerValue;
+    T.rows = component.data.rows;
+    T.on = component.data.on;
+    if (T.ready) return;
+    T.ready = true;
+    const NUM_W = 45;                       // width of the # column
+    const ACCENT = "#1c83e1";
+    const make = css => { const e = document.createElement("div"); e.style.cssText = "position:fixed;display:none;z-index:1000;" + css; document.body.appendChild(e); return e; };
+    const line = make("height:3px;border-radius:2px;pointer-events:none;background:" + ACCENT);
+    const band = make("pointer-events:none;opacity:.18;background:" + ACCENT);
+    const box = make("align-items:center;justify-content:space-evenly;user-select:none;box-sizing:border-box;font-size:16px;line-height:1");
+    const button = (text, title, cursor) => { const b = document.createElement("div"); b.textContent = text; b.title = title; b.style.cssText = "width:20px;height:24px;display:flex;align-items:center;justify-content:center;border-radius:4px;cursor:" + cursor;
+        b.onmouseenter = () => b.style.background = "rgba(128,128,128,.3)"; b.onmouseleave = () => b.style.background = "none"; box.appendChild(b); return b; };
+    const add = button("+", "Add a row above this one", "pointer");
+    const grip = button("\u283f", "Drag to move this row", "grab");
+    let row = -1, drag = null;
+    const geometry = () => {
+        const wrap = document.querySelector('[class*="st-key-cbkeep_builds_"]');
+        const canvas = wrap && wrap.querySelector('canvas[data-testid="data-grid-canvas"]');
+        const scroller = wrap && wrap.querySelector(".dvn-scroller");
+        if (!canvas || !scroller) return null;
+        const r = canvas.getBoundingClientRect(), s = scroller.getBoundingClientRect();
+        const h = Math.round(2.1875 * parseFloat(getComputedStyle(document.documentElement).fontSize));
+        const left = r.left + (T.rows > 100 ? 36 : 32);      // after the tick-box column
+        return { wrap, scroller, h, left, top: r.top + h - scroller.scrollTop, first: r.top + h,
+                 bottom: Math.min(r.bottom, s.top + scroller.clientHeight), x: r.left, w: scroller.clientWidth };
+    };
+    const hide = () => { box.style.display = "none"; row = -1; };
+    const place = (e, left, top, w, h) => { e.style.left = left + "px"; e.style.top = top + "px"; e.style.width = w + "px"; e.style.height = h + "px"; };
+    document.addEventListener("pointermove", e => {
+        if (drag) { drag.y = e.clientY; return; }
+        const g = T.on && e.pointerType !== "touch" ? geometry() : null;
+        const inside = g && e.clientX >= g.left && e.clientX < g.left + NUM_W && e.clientY >= g.first && e.clientY < g.bottom
+            && (box.contains(e.target) || g.wrap.contains(e.target));
+        const i = inside ? Math.floor((e.clientY - g.top) / g.h) : -1;
+        if (i < 0 || i >= T.rows) { if (row >= 0) hide(); return; }
+        const top = g.top + i * g.h;
+        if (top < g.first - 1 || top + g.h > g.bottom + 1) { hide(); return; }     // half-hidden row
+        row = i;
+        const app = getComputedStyle(document.querySelector(".stApp") || document.body);
+        box.style.background = app.backgroundColor; box.style.color = app.color;
+        place(box, g.left + 1, top + 1, NUM_W - 2, g.h - 2);
+        box.style.display = "flex";
+    }, true);
+    document.addEventListener("scroll", () => { if (!drag) hide(); }, true);
+    add.addEventListener("click", () => { const at = row; hide(); if (at >= 0) T.send("insert", { at }); });
+    const stop = save => {
+        const d = drag; drag = null;
+        line.style.display = band.style.display = "none"; grip.style.cursor = "grab"; hide();
+        if (save && d && d.to !== d.from && d.to !== d.from + 1) T.send("move", { from: d.from, to: d.to });
+    };
+    const follow = () => {
+        if (!drag) return;
+        const g = geometry();
+        if (!g) { stop(false); return; }
+        if (drag.y < g.first + 20) g.scroller.scrollTop -= 8;          // near an edge: scroll the table along
+        else if (drag.y > g.bottom - 20) g.scroller.scrollTop += 8;
+        const top = g.first - g.scroller.scrollTop;
+        drag.to = Math.max(0, Math.min(T.rows, Math.round((drag.y - top) / g.h)));
+        const ly = top + drag.to * g.h, by = top + drag.from * g.h;
+        place(line, g.x, Math.max(g.first, Math.min(g.bottom, ly)) - 1, g.w, 3); line.style.display = "block";
+        place(band, g.x, by, g.w, g.h); band.style.display = by >= g.first - 1 && by + g.h <= g.bottom + 1 ? "block" : "none";
+        requestAnimationFrame(follow);
+    };
+    grip.addEventListener("pointerdown", e => {
+        if (e.button !== 0 || row < 0) return;
+        e.preventDefault();
+        grip.setPointerCapture(e.pointerId);
+        grip.style.cursor = "grabbing";
+        drag = { from: row, to: row, y: e.clientY };
+        follow();
+    });
+    grip.addEventListener("pointerup", () => { if (drag) stop(true); });
+    grip.addEventListener("pointercancel", () => { if (drag) stop(false); });
+    document.addEventListener("keydown", e => { if (e.key === "Escape" && drag) stop(false); }, true);
+}
+"""
+try:
+    _row_tools = st.components.v2.component("cb_row_tools", js=_ROW_TOOLS_JS)
+except Exception:
+    _row_tools = None
+
+
+def _row_request(name):
+    """What the handles sent: {'at': row} for ＋, {'from': row, 'to': gap} for a drag."""
+    res = st.session_state.get("cb_row_tools")
+    val = res.get(name) if isinstance(res, dict) else getattr(res, name, None)
+    return val or {}
+
+
+def _on_row_insert():
+    at, rows = _row_request("insert").get("at"), st.session_state.get("builds_row_ids", [])
+    if at is None or not 0 <= at < len(rows):
+        return
+    st.session_state["builds_row_op"] = {
+        "kind": "insert", "prev": next((i for i in reversed(rows[:at]) if i is not None), None),
+        "next": next((i for i in rows[at:] if i is not None), None)}
+
+
+def _on_row_move():
+    req, rows = _row_request("move"), list(st.session_state.get("builds_row_ids", []))
+    start, to = req.get("from"), req.get("to")
+    if start is None or to is None or not 0 <= start < len(rows) or rows[start] is None:
+        return
+    build_id = rows[start]
+    st.session_state["builds_row_op"] = {
+        "kind": "move", "id": build_id,
+        "prev": next((i for i in reversed(rows[:to]) if i is not None and i != build_id), None),
+        "next": next((i for i in rows[to:] if i is not None and i != build_id), None)}
+
+
+def _row_tools_listener(n_rows):
+    if _row_tools is None:
+        return
+    try:
+        st.html("<style>.st-key-cb_row_tools_box { display: none; }</style>")
+        with st.container(key="cb_row_tools_box"):
+            _row_tools(key="cb_row_tools", data={"rows": n_rows, "on": SORT_ORDER_COLUMN["enabled"]},
+                       on_insert_change=_on_row_insert, on_move_change=_on_row_move)
     except Exception:
         pass
 
