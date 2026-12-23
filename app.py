@@ -1189,7 +1189,7 @@ def _builds_editor(builds, frame, key, label, month=None):
                                        if isinstance(n, str) and pd.notna(i)}
     st.caption("Click a cell to edit (saves automatically, keep going) · add a build in the empty last row · "
                "to delete, tick the box at the left of a row and click 🗑️"
-               + (" · a yellow dot marks rows with a comment" if _row_tools is not None else "")
+               + (" · a yellow # box marks rows with a comment" if _row_tools is not None else "")
                + (" · point at a row's # to add a row above it (＋) or drag it (⠿)"
                   if _row_tools is not None and SORT_ORDER_COLUMN["enabled"] else ""))
     save_bar = st.container()           # save status and delete confirmation show here
@@ -2642,17 +2642,17 @@ export default function(component) {
     grip.addEventListener("pointerup", () => { if (drag) stop(true); });
     grip.addEventListener("pointercancel", () => { if (drag) stop(false); });
     document.addEventListener("keydown", e => { if (e.key === "Escape" && drag) stop(false); }, true);
-    // Rows with a comment get a small yellow dot beside their number. It's laid over the table (clicks pass
+    // Rows with a comment get their # box tinted yellow. The tint is laid over the table (clicks pass
     // through) and follows scrolling.
     const marks = [];
     const paint = () => {
         const g = T.notes.length ? geometry() : null;
         let used = 0;
         for (const i of g ? T.notes : []) {
-            const top = g.top + i * g.h + g.h / 2 - 4;
-            if (top < g.first || top + 8 > g.bottom) continue;          // scrolled out of view
-            const m = marks[used] || (marks[used] = make("z-index:1;pointer-events:none;border-radius:50%;background:#ffb300"));
-            place(m, g.left + 7, top, 8, 8); m.style.display = "block"; used++;
+            const top = Math.max(g.first, g.top + i * g.h), end = Math.min(g.bottom, g.top + (i + 1) * g.h);
+            if (end <= top) continue;                                   // scrolled out of view
+            const m = marks[used] || (marks[used] = make("z-index:1;pointer-events:none;background:rgba(255,179,0,.4)"));
+            place(m, g.left, top, NUM_W, end - top); m.style.display = "block"; used++;
         }
         for (let k = used; k < marks.length; k++) marks[k].style.display = "none";
         requestAnimationFrame(paint);
@@ -2695,7 +2695,7 @@ def _on_row_move():
 
 
 def _row_tools_listener(n_rows, notes=()):
-    """notes: positions (top row = 0) of the rows with a comment, which get a dot."""
+    """notes: positions (top row = 0) of the rows with a comment, whose # box is tinted."""
     if _row_tools is None:
         return
     try:
