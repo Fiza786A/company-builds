@@ -199,9 +199,9 @@ def _fetch_all(table, cols):
 # Company Builds
 # ─────────────────────────────────────────────────────────────
 NOT_REQUIRED = "Not Required"
-BUILD_STATUSES = ["Pending", "In Progress", "Completed", NOT_REQUIRED]
-# QC Status has one more step: the SF QC is done but the Netchex QC isn't yet (counts as not QC'd).
+# SF is done but Netchex isn't yet. Offered in Status and QC Status; counts as not completed / not QC'd.
 SF_DONE = "SF Done, Netchex Pending"
+BUILD_STATUSES = ["Pending", "In Progress", SF_DONE, "Completed", NOT_REQUIRED]
 QC_STATUSES = ["Pending", "In Progress", SF_DONE, "Completed", NOT_REQUIRED]
 WAIT_CLIENT, WAIT_INTERNAL = "Waiting on Client", "Waiting on Internal Resource"
 STATUS_LABEL = {"Pending": "⚪ Pending", "In Progress": "🟡 In Progress", "Completed": "🟢 Completed",
@@ -1024,7 +1024,8 @@ def export_all_builds_excel(builds, raines):
         ("Total builds", len(builds) + len(raines)),
         ("Completed (incl. Raines)", done + len(raines)),
         ("In progress", int((builds.status == "In Progress").sum())),
-        ("Pending", int((builds.status == "Pending").sum())),
+        (SF_DONE, int((builds.status == SF_DONE).sum())),
+        ("Pending",int((builds.status == "Pending").sum())),
         ("Not Required", int((builds.status == NOT_REQUIRED).sum())),
         ("QC completed (company builds)", qc_done),
     ]
@@ -1188,6 +1189,7 @@ def _builds_editor(builds, frame, key, label, month=None):
                                        if isinstance(n, str) and pd.notna(i)}
     st.caption("Click a cell to edit (saves automatically, keep going) · add a build in the empty last row · "
                "to delete, tick the box at the left of a row and click 🗑️"
+               + (" · rows with a comment are highlighted yellow" if _row_tools is not None else "")
                + (" · point at a row's # to add a row above it (＋) or drag it (⠿)"
                   if _row_tools is not None and SORT_ORDER_COLUMN["enabled"] else ""))
     save_bar = st.container()           # save status and delete confirmation show here
@@ -1269,7 +1271,8 @@ def _builds_editor(builds, frame, key, label, month=None):
     # The rows on screen from top to bottom (None = not saved yet), so a moved row can be told apart.
     row_ids = [None if i is None or pd.isna(i) else int(i) for i in edited["id"]]
     st.session_state["builds_row_ids"] = row_ids
-    _row_tools_listener(len(row_ids))
+    _row_tools_listener(len(row_ids), [n for n, c in enumerate(edited["Comments"])
+                                       if isinstance(c, str) and c.strip()])
     # What each build looked like when it was last saved, so only real changes are written.
     last = st.session_state.setdefault(f"builds_last_{tag}", {
         rid: {f: _norm(f, r[c]) for c, f in BUILD_FIELDS.items()} for rid, r in originals.items()})
@@ -2211,7 +2214,8 @@ RAINES_BUILDS = [
     ('0YU', 'TT&C Hotel Group Llc. - DoubleTree Columbia', 'Supriya', "2026-05-15"),
 ]
 
-STATUS_COLORS = ["#A0A7B4", "#E8B33A", "#2E9E5B", "#4A5568"]   # Pending, In Progress, Completed, Not Required
+# Pending, In Progress, SF Done, Completed, Not Required (same order as BUILD_STATUSES)
+STATUS_COLORS = ["#A0A7B4", "#E8B33A", "#8E6CC0", "#2E9E5B", "#4A5568"]
 
 
 def _people(value):
@@ -2565,6 +2569,7 @@ export default function(component) {
     T.send = component.setTriggerValue;
     T.rows = component.data.rows;
     T.on = component.data.on;
+    T.notes = component.data.notes || [];    // positions of the rows that have a comment
     if (T.ready) return;
     T.ready = true;
     const NUM_W = 45;                       // width of the # column
@@ -2637,6 +2642,21 @@ export default function(component) {
     grip.addEventListener("pointerup", () => { if (drag) stop(true); });
     grip.addEventListener("pointercancel", () => { if (drag) stop(false); });
     document.addEventListener("keydown", e => { if (e.key === "Escape" && drag) stop(false); }, true);
+    // Rows with a comment get a yellow tint. It's laid over the table (clicks pass through) and follows scrolling.
+    const marks = [];
+    const paint = () => {
+        const g = T.notes.length ? geometry() : null;
+        let used = 0;
+        for (const i of g ? T.notes : []) {
+            const top = Math.max(g.first, g.top + i * g.h), end = Math.min(g.bottom, g.top + (i + 1) * g.h);
+            if (end <= top) continue;                                   // scrolled out of view
+            const m = marks[used] || (marks[used] = make("z-index:1;pointer-events:none;box-sizing:border-box;background:rgba(255,179,0,.2);border-left:4px solid #ffb300"));
+            place(m, g.x, top, g.w, end - top); m.style.display = "block"; used++;
+        }
+        for (let k = used; k < marks.length; k++) marks[k].style.display = "none";
+        requestAnimationFrame(paint);
+    };
+    paint();
 }
 """
 try:
@@ -2673,13 +2693,14 @@ def _on_row_move():
         "next": next((i for i in rows[to:] if i is not None and i != build_id), None)}
 
 
-def _row_tools_listener(n_rows):
+def _row_tools_listener(n_rows, notes=()):
+    """notes: positions (top row = 0) of the rows with a comment, which get highlighted."""
     if _row_tools is None:
         return
     try:
         st.html("<style>.st-key-cb_row_tools_box { display: none; }</style>")
         with st.container(key="cb_row_tools_box"):
-            _row_tools(key="cb_row_tools", data={"rows": n_rows, "on": SORT_ORDER_COLUMN["enabled"]},
+            _row_tools(key="cb_row_tools", data={"rows": n_rows, "on": SORT_ORDER_COLUMN["enabled"], "notes": list(notes)},
                        on_insert_change=_on_row_insert, on_move_change=_on_row_move)
     except Exception:
         pass
