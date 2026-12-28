@@ -1064,6 +1064,9 @@ def _month_frame(builds, choice):
     return builds[_build_months(builds) == choice]
 
 
+BLANK = "(Blank)"      # filter choice for builds where that cell is empty
+
+
 def _filter_builds(table, key, fields=None):
     """A row of filters above a builds table: search by name/code, and pick statuses or people.
     Empty filters show everything. Returns only the matching rows."""
@@ -1099,7 +1102,7 @@ def _filter_builds(table, key, fields=None):
             "Built By": (people_in("Built By"), str), "QC": (people_in("QC"), str),
             "Assigned By": (people_in("Assigned By"), str),
             "Company Name": (values_in("Company Name"), str), "Company Code": (values_in("Company Code"), str),
-            "Hierarchy": (values_in("Hierarchy"), str),
+            "Hierarchy": ([BLANK, *values_in("Hierarchy")], str),       # BLANK = no hierarchy entered
         }
         picks = {col: st.multiselect(col, options[col][0], key=k, format_func=options[col][1], placeholder="All")
                  for col, k in keys.items()}
@@ -1113,7 +1116,10 @@ def _filter_builds(table, key, fields=None):
     for col, chosen in picks.items():
         if not chosen:
             continue
-        if col in ("Status", "QC Status", "UA Status", "Balance Status", "Company Name", "Company Code", "Hierarchy"):
+        if col == "Hierarchy":
+            blank = table[col].map(lambda v: not (isinstance(v, str) and v.strip()))
+            keep &= table[col].isin(chosen) | (blank & (BLANK in chosen))
+        elif col in ("Status", "QC Status", "UA Status", "Balance Status", "Company Name", "Company Code"):
             keep &= table[col].isin(chosen)
         else:
             keep &= table[col].map(lambda v: any(p in chosen for p in _people(v)))
